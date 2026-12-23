@@ -79,10 +79,10 @@ app.get('/api/v1/clients', (req, res) => {
         'long_message': 'Status can only be one of the following: [backlog | in-progress | complete].',
       });
     }
-    const clients = db.prepare('select * from clients where status = ?').all(status);
+    const clients = db.prepare('select * from clients where status = ? order by priority, id').all(status);
     return res.status(200).send(clients);
   }
-  const statement = db.prepare('select * from clients');
+  const statement = db.prepare('select * from clients order by priority, id');
   const clients = statement.all();
   return res.status(200).send(clients);
 });
@@ -114,23 +114,88 @@ app.get('/api/v1/clients/:id', (req, res) => {
  *      priority (optional): integer,
  *
  */
+
 app.put('/api/v1/clients/:id', (req, res) => {
-  const id = parseInt(req.params.id , 10);
+  const id = Number(req.params.id);
   const { valid, messageObj } = validateId(id);
+
   if (!valid) {
-    res.status(400).send(messageObj);
+    return res.status(400).send(messageObj);
   }
 
-  let { status, priority } = req.body;
-  let clients = db.prepare('select * from clients').all();
-  const client = clients.find(client => client.id === id);
+  const { status, priority } = req.body;
+  const validStatuses = ['backlog', 'in-progress', 'complete'];
 
-  /* ---------- Update code below ----------*/
+  if (status !== undefined && !validStatuses.includes(status)) {
+    return res.status(400).send({
+      message: 'Invalid status provided.'
+    });
+  }
 
+  if (priority !== undefined &&
+      (!Number.isInteger(priority) || priority < 1)) {
+    return res.status(400).send({
+      message: 'Priority must be a positive integer.'
+    });
+  }
 
+  const updateClient = db.transaction(() => {
+    const clients = db.prepare(
+      'SELECT * FROM clients ORDER BY priority, id'
+    ).all();
 
-  return res.status(200).send(clients);
+    const client = clients.find(c => c.id === id);
+    const oldStatus = client.status;
+    const newStatus = status === undefined ? oldStatus : status;
+
+    if (oldStatus === newStatus && priority === undefined) {
+      return clients;
+    }
+
+    const targetClients = clients.filter(
+      c => c.status === newStatus && c.id !== id
+    );
+
+    const newPriority = priority === undefined
+      ? targetClients.length + 1
+      : Math.min(priority, targetClients.length + 1);
+
+    client.status = newStatus;
+    targetClients.splice(newPriority - 1, 0, client);
+
+    const update = db.prepare(
+      'UPDATE clients SET status = ?, priority = ? WHERE id = ?'
+    );
+
+    targetClients.forEach((c, index) => {
+      update.run(newStatus, index + 1, c.id);
+    });
+
+    if (oldStatus !== newStatus) {
+      const sourceClients = clients.filter(
+        c => c.status === oldStatus && c.id !== id
+      );
+
+      sourceClients.forEach((c, index) => {
+        update.run(oldStatus, index + 1, c.id);
+      });
+    }
+
+    return db.prepare(
+      'SELECT * FROM clients ORDER BY priority, id'
+    ).all();
+  });
+
+  try {
+    return res.status(200).send(updateClient());
+  } catch (error) {
+    console.error(error);
+    return res.status(500).send({
+      message: 'Failed to update client.'
+    });
+  }
 });
+
 
 app.listen(3001);
 console.log('app running on port ', 3001);
